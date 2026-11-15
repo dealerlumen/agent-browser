@@ -3,7 +3,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,16 +41,37 @@ fn validate_profile_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn get_auth_dir() -> PathBuf {
-    if let Some(home) = std::env::home_dir() {
-        home.join(".agent-browser").join("auth")
-    } else {
-        std::env::temp_dir().join("agent-browser").join("auth")
+// DealerLumen patch: the vault belongs to one account. The account is the daemon's namespace
+// (AGENT_BROWSER_NAMESPACE, the same value that already gives the daemon its own sockets), so a
+// daemon run for one dealer account reads and writes only that account's vault. With
+// AGENT_BROWSER_REQUIRE_NAMESPACE=1 the vault refuses to work at all without one.
+const NAMESPACE_ENV: &str = "AGENT_BROWSER_NAMESPACE";
+const REQUIRE_NAMESPACE_ENV: &str = "AGENT_BROWSER_REQUIRE_NAMESPACE";
+
+fn vault_account() -> Result<Option<String>, String> {
+    let ns = std::env::var(NAMESPACE_ENV)
+        .ok()
+        .map(|v| crate::validation::sanitize_session_component(&v))
+        .filter(|v| !v.is_empty());
+    if ns.is_none() && std::env::var(REQUIRE_NAMESPACE_ENV).map(|v| v == "1").unwrap_or(false) {
+        return Err(format!(
+            "The auth vault needs an account: set {} for this daemon ({}=1 is set).",
+            NAMESPACE_ENV, REQUIRE_NAMESPACE_ENV
+        ));
     }
+    Ok(ns)
 }
 
-fn get_profile_path(name: &str) -> PathBuf {
-    get_auth_dir().join(format!("{}.json", name))
+fn get_auth_dir() -> Result<PathBuf, String> {
+    let base = get_agent_browser_dir();
+    Ok(match vault_account()? {
+        Some(ns) => base.join("namespaces").join(ns).join("auth"),
+        None => base.join("auth"),
+    })
+}
+
+fn get_profile_path(name: &str) -> Result<PathBuf, String> {
+    Ok(get_auth_dir()?.join(format!("{}.json", name)))
 }
 
 const ENCRYPTION_KEY_ENV: &str = "AGENT_BROWSER_ENCRYPTION_KEY";
@@ -80,8 +100,9 @@ fn parse_key_hex(hex_str: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Read the encryption key from AGENT_BROWSER_ENCRYPTION_KEY env var or
-/// ~/.agent-browser/.encryption-key file (matching the Node.js implementation).
+/// DealerLumen patch: the key comes only from AGENT_BROWSER_ENCRYPTION_KEY, which the host sets
+/// from its secret store (one key per account). It is never generated into, written to or read
+/// from a file next to the saved logins. A legacy key file is reported, not used.
 fn get_encryption_key() -> Result<Vec<u8>, String> {
     if let Ok(key_hex) = std::env::var(ENCRYPTION_KEY_ENV) {
         return parse_key_hex(&key_hex).ok_or_else(|| {
@@ -91,61 +112,30 @@ fn get_encryption_key() -> Result<Vec<u8>, String> {
             )
         });
     }
-
-    let key_file = get_key_file_path();
-    if key_file.exists() {
-        let hex = fs::read_to_string(&key_file)
-            .map_err(|e| format!("Failed to read encryption key file: {}", e))?;
-        return parse_key_hex(&hex).ok_or_else(|| {
-            format!(
-                "Invalid encryption key in {}. Expected 64-character hex string.",
-                key_file.display()
-            )
-        });
-    }
-
-    Err(format!(
-        "Encryption key required. Set {} or ensure {} exists.",
-        ENCRYPTION_KEY_ENV,
-        key_file.display()
-    ))
+    let legacy = get_key_file_path();
+    Err(if legacy.exists() {
+        format!(
+            "Encryption key required in {}. The key file {} is no longer used: move the key into your secret store and delete the file.",
+            ENCRYPTION_KEY_ENV,
+            legacy.display()
+        )
+    } else {
+        format!("Encryption key required: set {} from your secret store.", ENCRYPTION_KEY_ENV)
+    })
 }
 
-/// Ensure an encryption key exists, auto-generating one only when neither the env var nor the key file is present.
 fn ensure_encryption_key() -> Result<Vec<u8>, String> {
-    if std::env::var_os(ENCRYPTION_KEY_ENV).is_some() || get_key_file_path().exists() {
-        return get_encryption_key();
-    }
+    get_encryption_key()
+}
 
-    let mut key = [0u8; 32];
-    getrandom::getrandom(&mut key).map_err(|e| format!("Failed to generate key: {}", e))?;
-    let key_hex = key.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-
-    let dir = get_agent_browser_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create directory: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
-
-    let key_file = get_key_file_path();
-    fs::write(&key_file, format!("{}\n", key_hex))
-        .map_err(|e| format!("Failed to write encryption key: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
-    }
-
-    let _ = writeln!(
-        std::io::stderr(),
-        "[agent-browser] Auto-generated encryption key at {} -- back up this file or set {}",
-        key_file.display(),
-        ENCRYPTION_KEY_ENV
-    );
-
-    Ok(key.to_vec())
+/// The account a profile is sealed to (empty when no namespace), used as AES-GCM associated data,
+/// so a profile file copied into another account's vault does not decrypt there even under the
+/// same key.
+fn seal_label() -> Result<Vec<u8>, String> {
+    Ok(match vault_account()? {
+        Some(ns) => format!("agent-browser-vault:{}", ns).into_bytes(),
+        None => Vec::new(),
+    })
 }
 
 /// Encrypt a profile to the JSON+base64 format compatible with Node.js.
@@ -161,8 +151,12 @@ fn encrypt_profile(profile: &AuthProfile) -> Result<String, String> {
     getrandom::getrandom(&mut iv).map_err(|e| format!("Failed to generate IV: {}", e))?;
 
     // aes_gcm appends the 16-byte auth tag to the ciphertext
+    let aad = seal_label()?;
     let encrypted = cipher
-        .encrypt(aes_gcm::Nonce::from_slice(&iv), plaintext.as_bytes())
+        .encrypt(
+            aes_gcm::Nonce::from_slice(&iv),
+            aes_gcm::aead::Payload { msg: plaintext.as_bytes(), aad: &aad },
+        )
         .map_err(|e| format!("Encryption failed: {}", e))?;
 
     let tag_offset = encrypted.len() - 16;
@@ -219,22 +213,25 @@ fn decrypt_profile(data: &[u8]) -> Result<AuthProfile, String> {
 
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Decryption key error: {}", e))?;
+        let aad = seal_label()?;
         let plaintext = cipher
-            .decrypt(aes_gcm::Nonce::from_slice(&iv), combined.as_slice())
-            .map_err(|e| format!("Decryption failed: {}", e))?;
+            .decrypt(
+                aes_gcm::Nonce::from_slice(&iv),
+                aes_gcm::aead::Payload { msg: combined.as_slice(), aad: &aad },
+            )
+            .map_err(|_| "Decryption failed: this saved login belongs to another account or key".to_string())?;
 
         let json_str = String::from_utf8(plaintext)
             .map_err(|e| format!("Decrypted data is not valid UTF-8: {}", e))?;
         return serde_json::from_str(&json_str).map_err(|e| format!("Invalid profile data: {}", e));
     }
 
-    // Fallback: try as plain unencrypted JSON profile
-    serde_json::from_str::<AuthProfile>(text)
-        .map_err(|_| "Profile is not a valid encrypted or unencrypted payload".to_string())
+    // DealerLumen patch: no plain-text profiles. A login is only ever read encrypted.
+    Err("Profile is not an encrypted payload; plain-text profiles are refused".to_string())
 }
 
 fn save_profile(profile: &AuthProfile) -> Result<(), String> {
-    let dir = get_auth_dir();
+    let dir = get_auth_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create auth dir: {}", e))?;
     #[cfg(unix)]
     {
@@ -243,7 +240,7 @@ fn save_profile(profile: &AuthProfile) -> Result<(), String> {
     }
 
     let encrypted_json = encrypt_profile(profile)?;
-    let path = get_profile_path(&profile.name);
+    let path = get_profile_path(&profile.name)?;
     fs::write(&path, &encrypted_json).map_err(|e| format!("Failed to write profile: {}", e))?;
     #[cfg(unix)]
     {
@@ -254,7 +251,7 @@ fn save_profile(profile: &AuthProfile) -> Result<(), String> {
 }
 
 fn load_profile(name: &str) -> Result<AuthProfile, String> {
-    let path = get_profile_path(name);
+    let path = get_profile_path(name)?;
     if !path.exists() {
         return Err(format!("Auth profile '{}' not found", name));
     }
@@ -325,7 +322,7 @@ pub fn credentials_get_full(name: &str) -> Result<AuthProfile, String> {
 
 pub fn credentials_delete(name: &str) -> Result<Value, String> {
     validate_profile_name(name)?;
-    let path = get_profile_path(name);
+    let path = get_profile_path(name)?;
     if !path.exists() {
         return Err(format!("Auth profile '{}' not found", name));
     }
@@ -334,7 +331,7 @@ pub fn credentials_delete(name: &str) -> Result<Value, String> {
 }
 
 pub fn credentials_list() -> Result<Value, String> {
-    let dir = get_auth_dir();
+    let dir = get_auth_dir()?;
     if !dir.exists() {
         return Ok(json!({ "profiles": [] }));
     }
@@ -567,5 +564,100 @@ mod tests {
             assert!(parsed["authTag"].is_string());
             assert!(parsed["data"].is_string());
         });
+    }
+
+    // ---- DealerLumen patch: one vault per account, the key only from the secret store.
+
+    fn account_env() -> crate::test_utils::EnvGuard<'static> {
+        crate::test_utils::EnvGuard::new(&["HOME", ENCRYPTION_KEY_ENV, NAMESPACE_ENV, REQUIRE_NAMESPACE_ENV])
+    }
+    fn tmp_home(env: &crate::test_utils::EnvGuard) -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        env.set("HOME", tmp.path().to_str().unwrap());
+        tmp
+    }
+    fn save(name: &str) -> Result<Value, String> {
+        credentials_set(name, "ana@lakeside.test", "Tr0ub4dor&3-horse", Some("https://portal.example"))
+    }
+    fn names() -> Vec<String> {
+        credentials_list().unwrap()["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn test_no_key_in_env_means_no_save_and_no_key_file() {
+        let env = account_env();
+        let home = tmp_home(&env);
+        env.remove(ENCRYPTION_KEY_ENV);
+        env.set(NAMESPACE_ENV, "acct-a");
+        let err = save("portal").unwrap_err();
+        assert!(err.contains("secret store"), "{}", err);
+        assert!(!home.path().join(".agent-browser/.encryption-key").exists(), "no key file is ever generated");
+    }
+
+    #[test]
+    fn test_a_legacy_key_file_is_not_used() {
+        let env = account_env();
+        let home = tmp_home(&env);
+        env.remove(ENCRYPTION_KEY_ENV);
+        fs::create_dir_all(home.path().join(".agent-browser")).unwrap();
+        fs::write(home.path().join(".agent-browser/.encryption-key"), "b".repeat(64)).unwrap();
+        let err = save("portal").unwrap_err();
+        assert!(err.contains("no longer used"), "{}", err);
+    }
+
+    #[test]
+    fn test_one_account_cannot_see_or_use_another_accounts_login() {
+        let env = account_env();
+        let _home = tmp_home(&env);
+        env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
+        env.set(NAMESPACE_ENV, "acct-a");
+        save("portal-ana").unwrap();
+        assert_eq!(names(), vec!["portal-ana".to_string()]);
+        assert_eq!(credentials_get_full("portal-ana").unwrap().password, "Tr0ub4dor&3-horse");
+
+        // The same machine, the same key even: account B sees nothing and loads nothing.
+        env.set(NAMESPACE_ENV, "acct-b");
+        assert!(names().is_empty(), "account B lists none of account A's logins");
+        assert!(credentials_get_full("portal-ana").unwrap_err().contains("not found"));
+        assert!(credentials_delete("portal-ana").is_err(), "and cannot delete them");
+    }
+
+    #[test]
+    fn test_a_login_file_copied_into_another_account_does_not_open() {
+        let env = account_env();
+        let home = tmp_home(&env);
+        env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
+        env.set(NAMESPACE_ENV, "acct-a");
+        save("portal-ana").unwrap();
+        let from = home.path().join(".agent-browser/namespaces/acct-a/auth/portal-ana.json");
+        let to_dir = home.path().join(".agent-browser/namespaces/acct-b/auth");
+        fs::create_dir_all(&to_dir).unwrap();
+        fs::copy(&from, to_dir.join("portal-ana.json")).unwrap();
+        env.set(NAMESPACE_ENV, "acct-b");
+        let err = credentials_get_full("portal-ana").unwrap_err();
+        assert!(err.contains("belongs to another account"), "{}", err);
+    }
+
+    #[test]
+    fn test_require_namespace_refuses_a_vault_without_an_account() {
+        let env = account_env();
+        let _home = tmp_home(&env);
+        env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
+        env.remove(NAMESPACE_ENV);
+        env.set(REQUIRE_NAMESPACE_ENV, "1");
+        assert!(save("portal").unwrap_err().contains("needs an account"));
+        assert!(credentials_list().unwrap_err().contains("needs an account"));
+    }
+
+    #[test]
+    fn test_plain_text_profiles_are_refused() {
+        let env = account_env();
+        let home = tmp_home(&env);
+        env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
+        env.set(NAMESPACE_ENV, "acct-a");
+        let dir = home.path().join(".agent-browser/namespaces/acct-a/auth");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plain.json"), r#"{"name":"plain","url":"https://x","username":"u","password":"p"}"#).unwrap();
+        assert!(credentials_get_full("plain").unwrap_err().contains("refused"));
     }
 }
